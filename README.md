@@ -1,72 +1,79 @@
-# NLFFF extrapolation from HMI vector magnetograms
+# NLFFF extrapolation from SHARP CEA maps
 
-`nlfff_optimization.py` reconstructs the magnetic field above one SHARP CEA
-patch. The example uses HARP 377 (NOAA 11158) at 2011-02-15 00:00:00 TAI.
-The three input maps are included in `data/sharp_cea/`.
+The example uses NOAA AR 11158 (HARP 377), 2011 February 14 at 00:00 TAI.
+The three magnetograms are in `data/sharp_cea/`.
 
-## Run
+![Selected field lines above AR 11158](output/ar11158.png)
+
+The bottom plane shows the radial field. The line colors give the local
+field strength on a logarithmic scale. The tubes widen with height for
+visibility.
+
+## Run the example
+
+From the repository root, with Python 3.9 or later:
 
 ```sh
-python -m pip install numpy scipy astropy opencv-python pyvista tqdm
+python -m pip install numpy astropy opencv-python tqdm
 python nlfff_optimization.py
 ```
 
-The script writes the potential field, the NLFFF field, a diagnostic log and
-two field-line plots to `output/harp377_20110215_000000/`. Close the interactive
-window to finish. To run without a display, set `PYVISTA_OFF_SCREEN = True` and
-`SHOW_INTERACTIVE_WINDOWS = False`.
+The example produces a 74 × 37 × 37 field in `output/`. Use `--output` to
+choose a different file for a repeat run. The script will not overwrite
+an existing cube. To use another record,
+pass the path to its `.Br.fits` file with `--br`. Keep `.Bp.fits` and `.Bt.fits`
+beside it with the same prefix. The script checks the HARP number and record time.
 
-For another observation, change `HARPNUM` and `T_REC` at the top of the script.
-Use the record time in TAI. Place the three files in `data/sharp_cea/`, for example:
+## Settings
 
-```text
-hmi.sharp_cea_720s.377.20110215_000000_TAI.Bp.fits
-hmi.sharp_cea_720s.377.20110215_000000_TAI.Bt.fits
-hmi.sharp_cea_720s.377.20110215_000000_TAI.Br.fits
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--factor` | 10 | Target pixel width in multiples of 0.03 CEA degrees |
+| `--interpolation` | linear | Bilinear sampling; use `area` for area averaging |
+| `--weight` | uniform | Unit weight throughout the box; `cosine` tapers the sides and top |
+| `--taper` | 5 | Width of the cosine taper in grid cells |
+| `--iterations` | 10000 | Maximum number of relaxation steps |
+
+For example, to change only the boundary weighting:
+
+```sh
+python nlfff_optimization.py --weight cosine --taper 5
 ```
 
-For optional JSOC downloads, install `drms`, set the environment variable
-`JSOC_EMAIL` to your registered address and enable `DOWNLOAD_IF_MISSING`.
+Area averaging combines all pixels covered by a coarse cell. Opposite
+polarities can cancel within that cell. Bilinear interpolation uses a
+smaller neighborhood. Both choices affect the resolved field gradients.
+The cosine taper changes the weight of the force and divergence terms
+near the sides and top, leaving the prescribed boundary values fixed.
 
-## Coordinates and output
+## Field and coordinates
 
-The local axes point east, north and outward. HMI's theta component points
-south, so the input is **(Bp, -Bt, Br)**. The solver uses arrays indexed by
-`[x, y, z]`. The FITS primary array is indexed by `[component, z, y, x]`
-in Python, in gauss. For example:
+The local axes point west, north and outward. The input is `(Bp, -Bt, Br)`
+because the HMI theta component points south.
+Missing values are replaced by zero. The height in grid cells equals the
+shorter horizontal dimension. The solver divides the field by the maximum
+positive bottom Bz and restores gauss before writing. It estimates a single
+alpha from the lower boundary and integrates the linear force-free Green
+function to initialize the volume. The six faces stay fixed during relaxation.
+The solver adjusts the interior to reduce the Lorentz force and divergence.
+It halves the step if the objective increases and stops when the relative
+change falls below 1e-6 or a step or iteration limit is reached.
+
+The primary FITS array is **(component, x, y, z)** in NumPy. No further sign change
+or array flip is needed.
 
 ```python
 from astropy.io import fits
 
-field = fits.getdata("output/harp377_20110215_000000/nlfff_field.fits")
-bx, by, bz = field
-bottom_by = by[0]  # rows y, columns x
+path = "output/hmi.sharp_cea_720s.377.20110214_000000_TAI_10x_linear_uniform.fits"
+bx, by, bz = fits.getdata(path)
+bottom_by = by[:, :, 0]
 ```
 
-The NLFFF bottom plane is the processed boundary, not the native magnetogram.
-The script replaces nonfinite input values with zero, crops around strong
-radial flux, resizes by area averaging, smooths the maps and subtracts the
-mean of the radial component. These choices are configurable. `DXDEG` and
-`DYDEG` record the resized horizontal sampling in CEA degrees. The solver
-assumes equal unit grid steps; the output is a local box, not a sky WCS.
-
-## Method
-
-The starting field is a horizontally periodic FFT potential field. The
-observed vector boundary replaces its bottom plane. The sides and top stay
-fixed while the interior relaxes. A cosine taper reduces the contribution of
-the sides and top to the objective. Each accepted step reduces the weighted
-sum of the squared Lorentz-force proxy divided by field strength squared
-and the squared divergence.
-
-The run stops at the iteration limit or when the step search fails.
-`diagnostics.csv` records the objective, current-weighted sine of the
-field-current angle, relative mean absolute divergence and step length.
-Derivatives use grid-cell units. A lower objective alone does not establish
-a force-free solution.
-
-This single-frame example uses an FFT initial field and a tapered objective.
-It is distinct from the batch solver with tenfold bilinear resampling.
+The FITS header records the settings, initial alpha
+in solver coordinates, number of steps and stopping reason. `OBJFINAL` is
+evaluated on the field actually written. A small relative change in the
+objective alone does not measure the residual force or divergence.
 
 ## References
 

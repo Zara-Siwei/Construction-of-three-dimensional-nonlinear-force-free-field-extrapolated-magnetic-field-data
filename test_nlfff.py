@@ -1,64 +1,47 @@
-"""Checks for the SHARP input, FITS layout and discrete optimization step."""
+"""Checks for the SHARP boundary and the fixed faces of the NLFFF box."""
 
-import tempfile
 import unittest
-from pathlib import Path
 
+import cv2
 import numpy as np
-from astropy.io import fits
-from scipy.ndimage import gaussian_filter
 
 import nlfff_optimization as model
 
 
 class ExtrapolationTests(unittest.TestCase):
-    def test_record_time(self):
-        with tempfile.TemporaryDirectory() as folder:
-            directory = Path(folder)
-            for stamp in ("20110215_000000_TAI", "20110216_000000_TAI"):
-                (directory / f"hmi.sharp_cea_720s.377.{stamp}.Bt.fits").touch()
-            files = model.find_component_files(directory)
-            self.assertIn("20110215_000000_TAI", files["Bt"].name)
+    def test_sharp_components(self):
+        bottom, _ = model.read_boundary(model.BR_FILE, 10, "linear")
+        self.assertEqual(bottom.shape, (3, 74, 37))
+        for plane, name, sign in zip(bottom, ("Bp", "Bt", "Br"), (1, -1, 1)):
+            path = model.BR_FILE.with_name(model.BR_FILE.name.replace(".Br.", f".{name}."))
+            image, _ = model.read_map(path)
+            expected = cv2.resize(image, (74, 37), interpolation=cv2.INTER_LINEAR)
+            np.testing.assert_allclose(plane.T, sign * expected)
 
-    def test_northward_boundary(self):
-        boundary = model.load_boundary()
-        bt, _ = model.read_image_hdu(boundary.source_files["Bt"])
-        br, _ = model.read_image_hdu(boundary.source_files["Br"])
-        bt = model.resize_image(bt[model.crop_bbox_from_bz(br)], model.MAX_XY_POINTS)
-        bt = gaussian_filter(bt, model.GAUSSIAN_SIGMA_PIXELS)
-        np.testing.assert_allclose(boundary.by.T, -bt * model.TRANSVERSE_SCALE)
+    def test_area_sampling(self):
+        bottom, _ = model.read_boundary(model.BR_FILE, 5, "area")
+        self.assertEqual(bottom.shape, (3, 148, 75))
+        br, _ = model.read_map(model.BR_FILE)
+        self.assertAlmostEqual(bottom[2].mean(), br.mean(), places=5)
 
-    def test_fits_axes(self):
-        x, y, z = np.indices((7, 5, 3))
-        cube = model.stack_for_fits(x, y, z)
-        self.assertEqual(cube.shape, (3, 3, 5, 7))
-        np.testing.assert_array_equal(cube[:, 2, 4, 6], [6, 4, 2])
+    def test_boundary_weights(self):
+        shape = (12, 10, 9)
+        self.assertTrue(np.all(model.boundary_weight(shape, "uniform", 2) == 1))
+        weight = model.boundary_weight(shape, "cosine", 2)
+        np.testing.assert_allclose(weight[:3, 5, 0], [0, 0.5, 1])
+        np.testing.assert_allclose(weight[6, 5, -3:], [1, 0.5, 0])
+        self.assertEqual(weight[6, 5, 0], 1)
 
-    def test_fixed_faces_and_decreasing_objective(self):
-        boundary = model.load_boundary()
-        normalized, scale = model.normalize_boundary(boundary)
-        potential = model.potential_field_fft(normalized.bz, nz=5)
-        field = model.run_nlfff(normalized, potential)
-        self.assertLess(field[3][-1].objective, field[3][0].objective)
-        for component, initial in zip(field[:3], potential):
-            np.testing.assert_array_equal(component[:, :, -1], initial[:, :, -1])
-            np.testing.assert_array_equal(component[[0, -1], :, 1:], initial[[0, -1], :, 1:])
-            np.testing.assert_array_equal(component[:, [0, -1], 1:], initial[:, [0, -1], 1:])
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "field.fits"
-            model.write_field_fits(path, *field[:3], boundary, scale, "nlfff")
-            cube = fits.getdata(path, memmap=False)
-            for plane, expected in zip(cube[:, 0], (boundary.bx, boundary.by, boundary.bz)):
-                np.testing.assert_allclose(plane, expected.T)
-
-    def test_optimization_direction(self):
-        rng = np.random.default_rng(1)
-        field = rng.normal(size=(3, 8, 9, 10))
-        direction = rng.normal(size=field.shape)
-        weight = model.make_weight(field.shape[1:])
-        step = 1e-6
-        plus = model.objective_and_force(*(field + step * direction), weight)[0]
-        minus = model.objective_and_force(*(field - step * direction), weight)[0]
-        force = model.objective_and_force(*field, weight)[1]
-        predicted = -2 * np.sum(direction * force) / field[0].size
-        self.assertAlmostEqual((plus - minus) / (2 * step), predicted, places=7)
+    def test_fixed_faces(self):
+        shape = (9, 8, 7)
+        axes = model.grid(shape)
+        initial = np.random.default_rng(1).normal(size=(3, *shape))
+        for mode in ("uniform", "cosine"):
+            weight = model.boundary_weight(shape, mode, 2)
+            field, steps, _, _ = model.relax(initial, axes, weight, 5)
+            self.assertGreater(steps, 0)
+            self.assertFalse(np.array_equal(field, initial))
+            for axis in (1, 2, 3):
+                np.testing.assert_array_equal(
+                    np.take(field, [0, -1], axis), np.take(initial, [0, -1], axis)
+                )

@@ -1,153 +1,74 @@
-# NLFFF Demo
+# NLFFF extrapolation from HMI vector magnetograms
 
-This folder is a clean demo pipeline for an HMI SHARP CEA active region:
-
-- download `Bp`, `Bt`, `Br` from JSOC;
-- crop, downsample, smooth, and flux-balance the boundary;
-- compute a potential field by FFT;
-- relax an optimization-style NLFFF field from the observed bottom vector boundary;
-- save both fields as FITS;
-- render field lines with PyVista, not Matplotlib.
-
-Default target:
-
-- NOAA AR: `11158`
-- HARP: `377`
-- Time: `2011.02.15_00:00:00_TAI`
-- Why this one: AR 11158 is a classic sigmoid / strong-PIL / X2.2-event active region used heavily in NLFFF studies, and it is much better for a twisted-field demo than quiet or diffuse regions.
-
-Useful references:
-
-- Zhao et al. 2014, "Temporal Evolution of the Magnetic Topology of the NOAA Active Region 11158": https://arxiv.org/abs/1404.5004
-- Bobra et al. 2014, "The HMI Vector Magnetic Field Pipeline: SHARPs": https://arxiv.org/abs/1404.1879
-- Wiegelmann 2008, "Optimization code with weighting function for the reconstruction of coronal magnetic fields": https://arxiv.org/abs/0802.0124
-
-DRMS check used:
-
-```text
-hmi.Mharp_720s[377][2011.02.15_00:00:00_TAI]
-HARPNUM=377, NOAA_ARS=11158
-```
+`nlfff_optimization.py` reconstructs the magnetic field above one SHARP CEA
+patch. The example uses HARP 377 (NOAA 11158) at 2011-02-15 00:00:00 TAI.
+The three input maps are included in `data/sharp_cea/`.
 
 ## Run
 
-Use your known-good Python:
-
-```powershell
-& "G:\python_projects\envs\WPy64-31241\python-3.12.4.amd64\python.exe" "E:\python项目\NLFFF-master\Perfect-NLFFF-master\perfect_nlfff_demo.py"
+```sh
+python -m pip install numpy scipy astropy opencv-python pyvista tqdm
+python nlfff_optimization.py
 ```
 
-The main parameters are at the top of `perfect_nlfff_demo.py`.
+The script writes the potential field, the NLFFF field, a diagnostic log and
+two field-line plots to `output/harp377_20110215_000000/`. Close the interactive
+window to finish. To run without a display, set `PYVISTA_OFF_SCREEN = True` and
+`SHOW_INTERACTIVE_WINDOWS = False`.
 
-Good first-run settings are already selected:
-
-```python
-MAX_XY_POINTS = 120
-Z_SIZE = 72
-NLFFF_ITERATIONS = 450
-WEIGHT_TAPER_CELLS = 10
-```
-
-For a better-looking but heavier run, try:
-
-```python
-MAX_XY_POINTS = 180
-Z_SIZE = 96
-NLFFF_ITERATIONS = 2000
-FIELDLINE_SEEDS = 350
-```
-
-Raise only one or two parameters at a time. Memory and runtime scale quickly with the 3D grid size.
-
-Double-click / interactive PyVista use is enabled by default:
-
-```python
-PYVISTA_OFF_SCREEN = False
-SHOW_INTERACTIVE_WINDOWS = True
-INTERACTIVE_VIEW_TARGETS = ("nlfff",)
-```
-
-With these settings the script still saves PNG files, then opens an interactive PyVista window for the NLFFF result. Change `INTERACTIVE_VIEW_TARGETS` to `("potential", "nlfff")` if you also want the potential-field window.
-
-## Field-Line Style
-
-The field-line controls are all near the top of `perfect_nlfff_demo.py`.
-
-Useful seed modes:
-
-- `pil_shear`: high transverse field near the polarity inversion line. Best first choice for flux-rope-like low-lying twisted lines.
-- `strong_bz`: strongest vertical-field footpoints. Good for full active-region connectivity, but often less focused on the rope.
-- `strong_bh`: strongest horizontal-field footpoints. Good for sheared core fields.
-- `mixed_bz_bh`: strong vertical and transverse field together.
-- `polarity_balanced`: equal positive/negative polarity footpoints.
-- `grid`: uniform seeds; useful for debugging.
-- `j_over_b_low`: low-corona current proxy; often highlights current-carrying bundles.
-- `random_weighted`: repeatable random seeds weighted toward the shear channel.
-
-Useful color modes:
-
-- `j_over_b`: relative current strength, good for current channels and reconnection-looking structures.
-- `bmag`: field strength.
-- `height`: emphasizes loop height and geometry.
-- `alpha`: signed `J.B/B^2`, a force-free-alpha/twist proxy.
-- `current_helicity`: signed `J.B`, useful for helicity/current handedness.
-- `solid`: one clean color, no colorbar; useful when geometry matters more than diagnostics.
-
-Good display combinations:
-
-- Pretty flux-rope demo: `FIELDLINE_SEED_MODE = "pil_shear"`, `FIELDLINE_COLOR_MODE = "j_over_b"`, `FIELDLINE_CMAP = "turbo"`.
-- Twist sign check: `FIELDLINE_SEED_MODE = "pil_shear"`, `FIELDLINE_COLOR_MODE = "alpha"`, `FIELDLINE_SIGNED_CMAP = "coolwarm"`.
-- Clean publication-style geometry: `FIELDLINE_COLOR_MODE = "solid"` and choose `FIELDLINE_SOLID_COLOR`.
-
-## Outputs
-
-The default output folder is:
+For another observation, change `HARPNUM` and `T_REC` at the top of the script.
+Use the record time in TAI. Place the three files in `data/sharp_cea/`, for example:
 
 ```text
-Perfect-NLFFF-master/output/harp377_20110215_000000
+hmi.sharp_cea_720s.377.20110215_000000_TAI.Bp.fits
+hmi.sharp_cea_720s.377.20110215_000000_TAI.Bt.fits
+hmi.sharp_cea_720s.377.20110215_000000_TAI.Br.fits
 ```
 
-Files:
+For optional JSOC downloads, install `drms`, set the environment variable
+`JSOC_EMAIL` to your registered address and enable `DOWNLOAD_IF_MISSING`.
 
-- `potential_field.fits`
-- `nlfff_field.fits`
-- `diagnostics.csv`
-- `potential_fieldlines.png`
-- `nlfff_fieldlines.png`
+## Coordinates and output
 
-FITS axis order:
+The local axes point east, north and outward. HMI's theta component points
+south, so the input is **(Bp, -Bt, Br)**. The solver uses arrays indexed by
+`[x, y, z]`. The FITS primary array is indexed by `[component, z, y, x]`
+in Python, in gauss. For example:
 
-```text
-component,z,y,x
-component 0 = Bx = Bp
-component 1 = By = -Bt
-component 2 = Bz = Br
-unit = Gauss
+```python
+from astropy.io import fits
+
+field = fits.getdata("output/harp377_20110215_000000/nlfff_field.fits")
+bx, by, bz = field
+bottom_by = by[0]  # rows y, columns x
 ```
 
-HTML export is attempted, but PyVista needs extra `trame` dependencies for that. PNG output works without them.
+The NLFFF bottom plane is the processed boundary, not the native magnetogram.
+The script replaces nonfinite input values with zero, crops around strong
+radial flux, resizes by area averaging, smooths the maps and subtracts the
+mean of the radial component. These choices are configurable. `DXDEG` and
+`DYDEG` record the resized horizontal sampling in CEA degrees. The solver
+assumes equal unit grid steps; the output is a local box, not a sky WCS.
 
-## Important Caveats
+## Method
 
-This is a demo-grade NLFFF implementation, not a production replacement for mature codes such as the Wiegelmann optimization code or magnetofrictional codes used in many papers.
+The starting field is a horizontally periodic FFT potential field. The
+observed vector boundary replaces its bottom plane. The sides and top stay
+fixed while the interior relaxes. A cosine taper reduces the contribution of
+the sides and top to the objective. Each accepted step reduces the weighted
+sum of the squared Lorentz-force proxy divided by field strength squared
+and the squared divergence.
 
-Reasons:
+The run stops at the iteration limit or when the step search fails.
+`diagnostics.csv` records the objective, current-weighted sine of the
+field-current angle, relative mean absolute divergence and step length.
+Derivatives use grid-cell units. A lower objective alone does not establish
+a force-free solution.
 
-- HMI photospheric vector fields are not force-free. NLFFF codes usually preprocess the bottom boundary.
-- Real published flux-rope figures often use carefully chosen seed points, rendering, preprocessing, and sometimes data-constrained flux-rope insertion or magnetofrictional evolution.
-- A visually beautiful twisted flux rope is not guaranteed from a single raw vector magnetogram.
+This single-frame example uses an FFT initial field and a tapered objective.
+It is distinct from the batch solver with tenfold bilinear resampling.
 
-## Hard Problems In The Old Script
+## References
 
-The old scripts are useful as a translation experiment, but several details can make the extrapolation look rough or physically weak:
-
-- The saved LFFF file is normalized by `bzmax`, while the NLFFF file is rescaled to Gauss. That makes direct comparisons misleading.
-- `wf` is effectively all ones. Optimization NLFFF needs side/top boundary tapering; otherwise fixed side/top errors pollute the volume.
-- There is no serious photospheric preprocessing. Raw SHARP data often violate force-free consistency.
-- The Green-function potential/LFFF loop is very expensive and numerically fragile near the singular point.
-- The code executes work at import time and mixes download, extrapolation, diagnostics, and plotting in one global script.
-- Matplotlib 3D line rendering can hide or reorder layers, which can make good field lines look bad.
-- The field-line seeds are not tuned to the polarity inversion line or high-shear channel.
-- Diagnostics are not written, so it is hard to know whether the optimization is actually improving.
-
-The new script fixes the workflow issues and adds diagnostics, but the physical limitations above still matter.
+- [Bobra et al. (2014), SHARP data products](https://arxiv.org/abs/1404.1879)
+- [Wiegelmann, optimization with a weighting function](https://arxiv.org/abs/0802.0124)

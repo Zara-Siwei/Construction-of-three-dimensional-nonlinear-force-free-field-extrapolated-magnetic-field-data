@@ -1,13 +1,15 @@
+"""Optimization NLFFF extrapolation from one HMI SHARP CEA magnetogram."""
+
 from __future__ import annotations
 
 import csv
 import math
 import os
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import cv2
-import drms
 import numpy as np
 import pyvista as pv
 from astropy.io import fits
@@ -15,24 +17,8 @@ from scipy.ndimage import gaussian_filter
 from tqdm import trange
 
 
-# =============================================================================
-# Default click-run demo settings: edit here first
-# =============================================================================
-#
-# 默认直接运行本脚本时，会做下面这件事：
-#   1. 使用 NOAA AR 11158 / HARP 377 / 2011-02-15 这个经典活动区；
-#   2. 读取或自动下载 SHARP CEA 的 Bp/Bt/Br；
-#   3. 输出势场和 NLFFF 的 FITS；
-#   4. 用 PyVista 画浅色背景、右侧竖 colorbar 的磁力线图；
-#   5. 最后弹出 NLFFF 交互窗口，方便你手动旋转视角。
-#
-# 后面想换数据，只改 HARPNUM / T_REC。
-# 后面想换图，只改 Visualization settings 区。
-
-PYTHON_NOTE = r'Use G:\python_projects\envs\WPy64-31241\python-3.12.4.amd64\python.exe'
-
-# ----- Data target -----
-JSOC_EMAIL = "liusiwei21@mails.ucas.ac.cn"
+# HARP 377 contains NOAA AR 11158. Use the TAI record time, not UTC.
+JSOC_EMAIL = os.getenv("JSOC_EMAIL")
 HARPNUM = 377
 T_REC = "2011.02.15_00:00:00_TAI"
 
@@ -41,19 +27,16 @@ PROJECT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_DIR / "data" / "sharp_cea"
 OUTPUT_DIR = PROJECT_DIR / "output" / f"harp{HARPNUM}_{T_REC.replace(':', '').replace('.', '').replace('_TAI', '')}"
 
-DOWNLOAD_IF_MISSING = True
+DOWNLOAD_IF_MISSING = False
 
-# ----- PC-friendly grid settings -----
-# A good first run for a normal desktop. Raise MAX_XY_POINTS to 160-220 and
-# NLFFF_ITERATIONS to 1500-5000 after the demo behaves well.
+# Grid dimensions and iteration limit
 MAX_XY_POINTS = 120
 Z_SIZE = 72
 NLFFF_ITERATIONS = 450
 SAVE_EVERY = 25
 
 # ----- Boundary conditioning -----
-# The transverse field is noisy and photospheric data are
-# not force-free; gentle smoothing and flux balancing make the demo much calmer.
+# Smoothing and mean subtraction change the measured boundary.
 CROP_TO_ACTIVE_REGION = True
 CROP_THRESHOLD = 0.12
 CROP_MARGIN_PIXELS = 70
@@ -79,7 +62,6 @@ INTERACTIVE_VIEW_TARGETS = ("nlfff",)  # choose from: "potential", "nlfff"
 BACKGROUND_COLOR = "#eef2f7"
 TEXT_COLOR = "#101418"
 MAGNETOGRAM_CMAP = "gray"
-MAGNETOGRAM_CLIP_GAUSS = 1500.0
 
 FIELDLINE_SEED_MODE = "pil_shear"
 FIELDLINE_COLOR_MODE = "j_over_b"
@@ -119,7 +101,7 @@ class Boundary:
     by: np.ndarray
     bz: np.ndarray
     header: fits.Header
-    cdelt_deg: float
+    pixel_scale_deg: tuple[float, float]
     source_files: dict[str, Path]
 
 
@@ -142,6 +124,10 @@ def download_sharp_cea() -> None:
     if len(existing) == 3 or not DOWNLOAD_IF_MISSING:
         return
 
+    if not JSOC_EMAIL:
+        raise ValueError("Set JSOC_EMAIL to your registered JSOC address.")
+    import drms
+
     print(f"Downloading JSOC SHARP CEA data: {jsoc_query()}")
     client = drms.Client(email=JSOC_EMAIL)
     request = client.export(jsoc_query(), method="url", protocol="fits")
@@ -152,20 +138,24 @@ def download_sharp_cea() -> None:
 
 
 def find_component_files(directory: Path) -> dict[str, Path]:
+    stamp = datetime.strptime(T_REC, "%Y.%m.%d_%H:%M:%S_TAI").strftime("%Y%m%d_%H%M%S_TAI")
+    prefix = f"hmi.sharp_cea_720s.{HARPNUM}.{stamp}"
     files = {}
-    for component in ("Bp", "Bt", "Br"):
-        matches = sorted(directory.glob(f"hmi.sharp_cea_720s.{HARPNUM}.*.{component}.fits"))
-        if matches:
-            files[component] = matches[-1]
+    for key in ("Bp", "Bt", "Br"):
+        path = directory / f"{prefix}.{key}.fits"
+        if path.is_file():
+            files[key] = path
     return files
 
 
 def read_image_hdu(path: Path) -> tuple[np.ndarray, fits.Header]:
-    hdul = fits.open(path)
-    hdu = hdul[1] if len(hdul) > 1 else hdul[0]
-    data = np.asarray(hdu.data, dtype=np.float64)
-    header = hdu.header.copy()
-    hdul.close()
+    with fits.open(path) as hdul:
+        hdu = hdul[1] if len(hdul) > 1 else hdul[0]
+        data = np.asarray(hdu.data, dtype=np.float64)
+        header = hdu.header.copy()
+    record = header["T_REC"].replace(".000_TAI", "_TAI")
+    if int(header["HARPNUM"]) != HARPNUM or record != T_REC:
+        raise ValueError(f"Unexpected HARP or record time in {path}")
     return np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0), header
 
 
@@ -208,8 +198,11 @@ def load_boundary() -> Boundary:
     bp_img, header = read_image_hdu(files["Bp"])
     bt_img, _ = read_image_hdu(files["Bt"])
     br_img, _ = read_image_hdu(files["Br"])
+    if bp_img.shape != bt_img.shape or bp_img.shape != br_img.shape:
+        raise ValueError("The three SHARP images must have the same dimensions.")
 
     y_slice, x_slice = crop_bbox_from_bz(br_img)
+    # HMI Bt points south; the local y axis points north.
     bx_img = bp_img[y_slice, x_slice]
     by_img = -bt_img[y_slice, x_slice]
     bz_img = br_img[y_slice, x_slice]
@@ -233,8 +226,10 @@ def load_boundary() -> Boundary:
     bx = np.ascontiguousarray(bx_img.T)
     by = np.ascontiguousarray(by_img.T)
     bz = np.ascontiguousarray(bz_img.T)
-    cdelt = float(header.get("CDELT1", 0.03))
-    return Boundary(bx=bx, by=by, bz=bz, header=header, cdelt_deg=cdelt, source_files=files)
+    ny, nx = bp_img[y_slice, x_slice].shape
+    scale = (abs(float(header["CDELT1"])) * nx / bx.shape[0],
+             abs(float(header["CDELT2"])) * ny / bx.shape[1])
+    return Boundary(bx, by, bz, header, scale, files)
 
 
 def normalize_boundary(boundary: Boundary) -> tuple[Boundary, float]:
@@ -246,29 +241,30 @@ def normalize_boundary(boundary: Boundary) -> tuple[Boundary, float]:
         by=boundary.by / bmax,
         bz=boundary.bz / bmax,
         header=boundary.header,
-        cdelt_deg=boundary.cdelt_deg,
+        pixel_scale_deg=boundary.pixel_scale_deg,
         source_files=boundary.source_files,
     )
     return scaled, bmax
 
 
-def potential_field_fft(bz0: np.ndarray, nz: int, dx: float = 1.0, dy: float = 1.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def potential_field_fft(bz0: np.ndarray, nz: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Periodic horizontal boundary, with unit spacing along all three axes."""
     nx, ny = bz0.shape
-    kx = 2.0 * np.pi * np.fft.fftfreq(nx, d=dx)
-    ky = 2.0 * np.pi * np.fft.fftfreq(ny, d=dy)
+    kx = 2.0 * np.pi * np.fft.fftfreq(nx)
+    ky = 2.0 * np.pi * np.fft.fftfreq(ny)
     kxg, kyg = np.meshgrid(kx, ky, indexing="ij")
     k = np.sqrt(kxg * kxg + kyg * kyg)
     safe_k = np.where(k == 0.0, 1.0, k)
 
     bz_hat0 = np.fft.fft2(bz0)
-    bz_hat0[0, 0] = 0.0
+    # The zero-frequency mode is a uniform vertical field.
 
     bx = np.zeros((nx, ny, nz), dtype=np.float64)
     by = np.zeros_like(bx)
     bz = np.zeros_like(bx)
 
     for iz in range(nz):
-        decay = np.exp(-k * float(iz))
+        decay = np.exp(-k * iz)
         bz_hat = bz_hat0 * decay
         bx_hat = -1j * kxg / safe_k * bz_hat
         by_hat = -1j * kyg / safe_k * bz_hat
@@ -302,17 +298,31 @@ def cross(ax: np.ndarray, ay: np.ndarray, az: np.ndarray, bx: np.ndarray, by: np
 
 
 def make_weight(shape: tuple[int, int, int]) -> np.ndarray:
+    """Taper at the sides and top only. The lower boundary is prescribed."""
     nx, ny, nz = shape
-    nb = int(min(WEIGHT_TAPER_CELLS, max(1, nx // 4), max(1, ny // 4), max(1, nz // 4)))
-    w = np.ones(shape, dtype=np.float64)
-    for ix in range(nx):
-        for iy in range(ny):
-            for iz in range(nz):
-                distance = min(ix, nx - 1 - ix, iy, ny - 1 - iy, nz - 1 - iz)
-                if distance < nb:
-                    w[ix, iy, iz] = 0.5 * (1.0 - math.cos(math.pi * distance / nb))
-    w[:, :, 0] = np.maximum(w[:, :, 0], 0.25)
-    return w
+    nb = min(WEIGHT_TAPER_CELLS, min(shape) // 4)
+    if nb <= 0:
+        return np.ones(shape)
+    x, y, z = np.ogrid[:nx, :ny, :nz]
+    dx = np.minimum(x, nx - 1 - x)
+    dy = np.minimum(y, ny - 1 - y)
+    distance = np.minimum(np.minimum(dx, dy), nz - 1 - z)
+    return 0.5 * (1 - np.cos(np.pi * np.minimum(distance, nb) / nb))
+
+
+def grad_transpose(a: np.ndarray, axis: int) -> np.ndarray:
+    """Transpose of the centered difference with one-sided end stencils."""
+    v = np.moveaxis(a, axis, 0)
+    out = np.zeros_like(v)
+    out[:-2] -= 0.5 * v[1:-1]
+    out[2:] += 0.5 * v[1:-1]
+    out[0] -= 1.5 * v[0]
+    out[1] += 2 * v[0]
+    out[2] -= 0.5 * v[0]
+    out[-3] += 0.5 * v[-1]
+    out[-2] -= 2 * v[-1]
+    out[-1] += 1.5 * v[-1]
+    return np.moveaxis(out, 0, axis)
 
 
 def objective_and_force(
@@ -326,42 +336,32 @@ def objective_and_force(
     jxbx, jxby, jxbz = cross(jx, jy, jz, bx, by, bz)
 
     b2 = bx * bx + by * by + bz * bz + B_EPS
-    omega_x = (jxbx - div_b * bx) / b2
-    omega_y = (jxby - div_b * by) / b2
-    omega_z = (jxbz - div_b * bz) / b2
-    omega_x *= weight
-    omega_y *= weight
-    omega_z *= weight
-    omega2 = omega_x * omega_x + omega_y * omega_y + omega_z * omega_z
+    lorentz2 = jxbx**2 + jxby**2 + jxbz**2
+    objective = float(np.mean(weight * (lorentz2 / b2 + div_b**2)))
 
-    tx, ty, tz = cross(omega_x, omega_y, omega_z, bx, by, bz)
-    fx, fy, fz = curl(tx, ty, tz)
-
-    tx, ty, tz = cross(omega_x, omega_y, omega_z, jx, jy, jz)
-    fx -= tx
-    fy -= ty
-    fz -= tz
-
-    dot_ob = omega_x * bx + omega_y * by + omega_z * bz
-    fx -= grad(dot_ob, 0)
-    fy -= grad(dot_ob, 1)
-    fz -= grad(dot_ob, 2)
-
-    fx += omega_x * div_b + omega2 * bx
-    fy += omega_y * div_b + omega2 * by
-    fz += omega_z * div_b + omega2 * bz
-
-    fx *= weight
-    fy *= weight
-    fz *= weight
-
-    objective = float(np.mean(weight * ((jxbx * jxbx + jxby * jxby + jxbz * jxbz) / b2 + div_b * div_b)))
+    # Differentiate the discrete objective. The weight belongs inside the
+    # transpose operators, where its variation across the taper matters.
+    scale = weight / b2
+    q = (scale * jxbx, scale * jxby, scale * jxbz)
+    tx, ty, tz = cross(bx, by, bz, *q)
+    direct = cross(*q, jx, jy, jz)
+    div_term = weight * div_b
+    curl_term = (
+        grad_transpose(ty, 2) - grad_transpose(tz, 1),
+        grad_transpose(tz, 0) - grad_transpose(tx, 2),
+        grad_transpose(tx, 1) - grad_transpose(ty, 0),
+    )
+    # Absorb the constant 2 / grid size into the step length.
+    force = tuple(
+        scale * lorentz2 / b2 * component - local - adjoint - grad_transpose(div_term, axis)
+        for axis, (component, local, adjoint) in enumerate(zip((bx, by, bz), direct, curl_term))
+    )
     jmag = np.sqrt(jx * jx + jy * jy + jz * jz)
     bmag = np.sqrt(b2)
     cw_sin = float(np.sum(np.sqrt(jxbx * jxbx + jxby * jxby + jxbz * jxbz)) / (np.sum(jmag * bmag) + B_EPS))
     div_l1 = float(np.mean(np.abs(div_b)) / (np.mean(bmag) + B_EPS))
     diag = Diagnostics(iteration=0, objective=objective, cw_sin=cw_sin, div_l1=div_l1, dt=0.0)
-    return objective, (fx, fy, fz), diag
+    return objective, force, diag
 
 
 def run_nlfff(boundary: Boundary, potential: tuple[np.ndarray, np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[Diagnostics]]:
@@ -393,7 +393,7 @@ def run_nlfff(boundary: Boundary, potential: tuple[np.ndarray, np.ndarray, np.nd
             bz[:, :, 0] = boundary.bz
 
             trial_objective, trial_force, trial_diag = objective_and_force(bx, by, bz, weight)
-            if np.isfinite(trial_objective) and trial_objective <= objective:
+            if np.isfinite(trial_objective) and trial_objective < objective:
                 objective = trial_objective
                 force = trial_force
                 dt = local_dt * DT_GROWTH
@@ -406,6 +406,8 @@ def run_nlfff(boundary: Boundary, potential: tuple[np.ndarray, np.ndarray, np.nd
 
         if not accepted:
             print(f"Stopped: no decreasing step at iteration {iteration}.")
+            if diagnostics[-1].iteration != iteration - 1:
+                diagnostics.append(Diagnostics(iteration - 1, objective, diag.cw_sin, diag.div_l1, dt))
             break
 
         if iteration % SAVE_EVERY == 0 or iteration == NLFFF_ITERATIONS:
@@ -415,7 +417,8 @@ def run_nlfff(boundary: Boundary, potential: tuple[np.ndarray, np.ndarray, np.nd
 
 
 def stack_for_fits(bx: np.ndarray, by: np.ndarray, bz: np.ndarray) -> np.ndarray:
-    return np.stack([np.moveaxis(bx, 2, 0), np.moveaxis(by, 2, 0), np.moveaxis(bz, 2, 0)])
+    # The solver uses (x, y, z); FITS stores x as the fastest axis.
+    return np.stack((bx, by, bz)).transpose(0, 3, 2, 1)
 
 
 def write_field_fits(path: Path, bx: np.ndarray, by: np.ndarray, bz: np.ndarray, boundary: Boundary, bscale: float, field_type: str) -> None:
@@ -424,13 +427,18 @@ def write_field_fits(path: Path, bx: np.ndarray, by: np.ndarray, bz: np.ndarray,
     hdr = hdu.header
     hdr["FIELD"] = field_type
     hdr["AXES"] = "component,z,y,x"
-    hdr["COMP0"] = "Bx=Bp"
-    hdr["COMP1"] = "By=-Bt"
-    hdr["COMP2"] = "Bz=Br"
+    hdr["COMP0"] = ("Bx", "Eastward; HMI Bp at the NLFFF boundary")
+    hdr["COMP1"] = ("By", "Northward; -HMI Bt at the NLFFF boundary")
+    hdr["COMP2"] = ("Bz", "Radial; HMI Br at the lower boundary")
+    hdr["BYSIGN"] = (-1, "HMI Bt to local By")
     hdr["BUNIT"] = "Gauss"
     hdr["HARPNUM"] = HARPNUM
     hdr["T_REC"] = T_REC
-    hdr["CDELT1"] = boundary.cdelt_deg
+    hdr["DXDEG"] = (boundary.pixel_scale_deg[0], "CEA sampling in x, degrees")
+    hdr["DYDEG"] = (boundary.pixel_scale_deg[1], "CEA sampling in y, degrees")
+    hdr["BMAX"] = (bscale, "Normalization field in Gauss")
+    hdr["SMOOTH"] = (GAUSSIAN_SIGMA_PIXELS, "Transverse Gaussian sigma in grid cells")
+    hdr["BALANCE"] = SUBTRACT_MEAN_BZ
     hdr["SOURCE"] = "HMI SHARP CEA 720s"
     hdu.writeto(path, overwrite=True)
 
@@ -591,7 +599,6 @@ def make_pyvista_view(
     br_norm = boundary.bz / (np.nanmax(np.abs(boundary.bz)) + B_EPS)
     plane.point_data["Br"] = np.clip(br_norm, -1.0, 1.0).ravel(order="F")
 
-    pv.OFF_SCREEN = PYVISTA_OFF_SCREEN
     plotter = pv.Plotter(off_screen=PYVISTA_OFF_SCREEN, window_size=(1500, 1100))
     plotter.set_background(BACKGROUND_COLOR)
     plotter.add_mesh(plane, scalars="Br", cmap=MAGNETOGRAM_CMAP, clim=(-1, 1), show_scalar_bar=False)
@@ -621,17 +628,12 @@ def make_pyvista_view(
             )
     plotter.add_text(title, position="upper_left", font_size=13, color=TEXT_COLOR)
     plotter.camera_position = [(nx * 0.55, -ny * 1.45, max(nx, ny) * 0.9), (nx * 0.52, ny * 0.48, 18), (0, 0, 1)]
+    plotter.camera.zoom(0.68)
     plotter.enable_anti_aliasing()
 
-    screenshot = path_prefix.with_suffix(".png")
-    plotter.screenshot(str(screenshot))
-    try:
-        plotter.export_html(str(path_prefix.with_suffix(".html")))
-    except Exception as exc:
-        print(f"HTML export skipped: {exc}")
-    if SHOW_INTERACTIVE_WINDOWS and view_target in INTERACTIVE_VIEW_TARGETS and not PYVISTA_OFF_SCREEN:
-        plotter.show(title=title)
-    plotter.close()
+    interactive = SHOW_INTERACTIVE_WINDOWS and view_target in INTERACTIVE_VIEW_TARGETS
+    plotter.show(title=title, screenshot=str(path_prefix.with_suffix(".png")),
+                 interactive=interactive and not PYVISTA_OFF_SCREEN, auto_close=True)
 
 
 def main() -> None:
@@ -639,7 +641,9 @@ def main() -> None:
     print(f"Output directory: {OUTPUT_DIR}")
     boundary_raw = load_boundary()
     boundary, bscale = normalize_boundary(boundary_raw)
-    nz = min(Z_SIZE, max(8, min(boundary.bx.shape)))
+    nz = min(Z_SIZE, *boundary.bx.shape)
+    if nz < 3:
+        raise ValueError("At least three grid points are required along each axis.")
 
     potential = potential_field_fft(boundary.bz, nz=nz)
     nlfff = run_nlfff(boundary, potential)
@@ -653,14 +657,14 @@ def main() -> None:
         OUTPUT_DIR / "potential_fieldlines",
         boundary,
         potential,
-        "Potential field: NOAA AR 11158 / HARP 377",
+        f"Potential field: HARP {HARPNUM} / {T_REC}",
         "potential",
     )
     make_pyvista_view(
         OUTPUT_DIR / "nlfff_fieldlines",
         boundary,
         nlfff_field,
-        "Optimization NLFFF: NOAA AR 11158 / HARP 377",
+        f"Optimization NLFFF: HARP {HARPNUM} / {T_REC}",
         "nlfff",
     )
     print("Done.")
